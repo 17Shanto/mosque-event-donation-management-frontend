@@ -1,0 +1,6 @@
+{
+  "name": "Masjid Amanah",
+  "description": "Islamic mosque event donation management portal for Mosque Admins and General Users.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
