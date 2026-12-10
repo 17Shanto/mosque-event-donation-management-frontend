@@ -249,7 +249,7 @@ export function MosqueAdminDonationLedger({
     }
   };
 
-  const handleExportPdf = (mode: PdfExportMode) => {
+  const handleExportPdf = async (mode: PdfExportMode) => {
     const scopeParts: string[] = [];
     if (selectedCollectorId !== 'ALL') {
       const selectedGroup = groups.find(
@@ -277,7 +277,7 @@ export function MosqueAdminDonationLedger({
         : undefined;
 
     try {
-      exportMosqueAdminDonationsPdf({
+      await exportMosqueAdminDonationsPdf({
         event,
         groups: filteredGroups,
         mosqueName,

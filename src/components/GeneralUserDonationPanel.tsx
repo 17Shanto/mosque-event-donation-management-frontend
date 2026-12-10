@@ -311,7 +311,7 @@ export function GeneralUserDonationPanel({
     }
   };
 
-  const handleExportPdf = (mode: PdfExportMode) => {
+  const handleExportPdf = async (mode: PdfExportMode) => {
     const scopeParts: string[] = [];
     if (statusFilter !== 'ALL') {
       scopeParts.push(`Status: ${statusFilter}`);
@@ -325,7 +325,7 @@ export function GeneralUserDonationPanel({
         : undefined;
 
     try {
-      exportGeneralUserDonationsPdf({
+      await exportGeneralUserDonationsPdf({
         event,
         entries: filteredEntries,
         totalEventEntriesCount: entries.length,

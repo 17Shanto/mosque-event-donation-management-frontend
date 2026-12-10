@@ -1,5 +1,5 @@
 import {jsPDF} from 'jspdf';
-import autoTable from 'jspdf-autotable';
+import autoTable, {type CellHookData} from 'jspdf-autotable';
 import type {
   CollectorEntriesGroup,
   DonationEntry,
@@ -8,17 +8,22 @@ import type {
 
 export type PdfExportMode = 'full' | 'summary';
 
+const PT_TO_MM = 25.4 / 72;
+const MM_TO_CSS_PX = 96 / 25.4;
+const CANVAS_SCALE = 4;
+const CANVAS_FONT_FAMILY =
+  '"Noto Sans Bengali", "Plus Jakarta Sans", "Inter", system-ui, sans-serif';
+
 const COLORS = {
   emerald: [15, 81, 50] as [number, number, number],
-  emeraldLight: [244, 250, 246] as [number, number, number],
-  emeraldBorder: [204, 227, 214] as [number, number, number],
+  headerBg: [242, 245, 243] as [number, number, number],
+  footBg: [245, 247, 246] as [number, number, number],
   charcoal: [24, 24, 27] as [number, number, number],
   stone: [87, 83, 78] as [number, number, number],
   muted: [120, 113, 108] as [number, number, number],
-  limestone: [250, 248, 244] as [number, number, number],
-  border: [228, 223, 213] as [number, number, number],
+  zebra: [250, 250, 249] as [number, number, number],
+  border: [220, 220, 216] as [number, number, number],
   amber: [154, 107, 18] as [number, number, number],
-  white: [255, 255, 255] as [number, number, number],
 };
 
 function toNum(val: string | number | undefined | null): number {
@@ -63,6 +68,368 @@ function slugifyFilename(value: string): string {
     .replace(/^-+|-+$/g, '')
     .slice(0, 48);
   return slug || 'mosque-event';
+}
+
+function containsNonLatin1(text: string): boolean {
+  return /[^\u0000-\u00FF]/.test(text);
+}
+
+async function ensureBengaliFontReady(): Promise<void> {
+  if (typeof document === 'undefined' || !('fonts' in document)) return;
+  try {
+    await Promise.race([
+      Promise.allSettled([
+        document.fonts.ready,
+        document.fonts.load('400 14px "Noto Sans Bengali"'),
+        document.fonts.load('600 14px "Noto Sans Bengali"'),
+        document.fonts.load('700 14px "Noto Sans Bengali"'),
+      ]),
+      new Promise((resolve) => setTimeout(resolve, 1800)),
+    ]);
+  } catch {
+    // Proceed cleanly with system fallback fonts if font loading times out
+  }
+}
+
+function splitGraphemes(text: string): string[] {
+  const intlWithSegmenter = Intl as typeof Intl & {
+    Segmenter?: new (
+      locale?: string,
+      options?: {granularity: 'grapheme' | 'word' | 'sentence'},
+    ) => {segment: (input: string) => Iterable<{segment: string}>};
+  };
+  if (typeof intlWithSegmenter.Segmenter === 'function') {
+    const segmenter = new intlWithSegmenter.Segmenter('bn', {
+      granularity: 'grapheme',
+    });
+    return Array.from(segmenter.segment(text), (item) => item.segment);
+  }
+  return Array.from(text);
+}
+
+let sharedMeasureCanvas: HTMLCanvasElement | null = null;
+function getMeasureContext(): CanvasRenderingContext2D | null {
+  if (typeof document === 'undefined') return null;
+  if (!sharedMeasureCanvas) {
+    sharedMeasureCanvas = document.createElement('canvas');
+  }
+  return sharedMeasureCanvas.getContext('2d');
+}
+
+function buildCanvasFont(
+  fontSizeCssPx: number,
+  fontWeight: 'normal' | 'bold',
+): string {
+  return `${fontWeight === 'bold' ? '600' : '400'} ${fontSizeCssPx}px ${CANVAS_FONT_FAMILY}`;
+}
+
+function wrapCanvasText(
+  text: string,
+  maxWidthMm: number,
+  fontSizePt: number,
+  fontWeight: 'normal' | 'bold',
+): string[] {
+  const ctx = getMeasureContext();
+  if (!ctx) return text.split('\n');
+
+  const fontSizeCssPx = fontSizePt * (96 / 72);
+  const maxWidthCssPx = Math.max(12, maxWidthMm * MM_TO_CSS_PX);
+  ctx.font = buildCanvasFont(fontSizeCssPx, fontWeight);
+
+  const paragraphs = text.split('\n');
+  const wrappedLines: string[] = [];
+
+  for (const para of paragraphs) {
+    const trimmedPara = para.trim();
+    if (!trimmedPara) {
+      wrappedLines.push('');
+      continue;
+    }
+
+    const words = trimmedPara.split(/\s+/);
+    let currentLine = '';
+
+    for (const word of words) {
+      const candidate = currentLine ? `${currentLine} ${word}` : word;
+      if (ctx.measureText(candidate).width <= maxWidthCssPx) {
+        currentLine = candidate;
+        continue;
+      }
+
+      if (currentLine) {
+        wrappedLines.push(currentLine);
+        currentLine = '';
+      }
+
+      if (ctx.measureText(word).width <= maxWidthCssPx) {
+        currentLine = word;
+      } else {
+        // Break single ultra-long token along grapheme boundaries so Bengali clusters stay intact
+        let chunk = '';
+        for (const grapheme of splitGraphemes(word)) {
+          const nextChunk = chunk + grapheme;
+          if (chunk && ctx.measureText(nextChunk).width > maxWidthCssPx) {
+            wrappedLines.push(chunk);
+            chunk = grapheme;
+          } else {
+            chunk = nextChunk;
+          }
+        }
+        currentLine = chunk;
+      }
+    }
+
+    if (currentLine) {
+      wrappedLines.push(currentLine);
+    }
+  }
+
+  return wrappedLines.length > 0 ? wrappedLines : [''];
+}
+
+function renderCanvasTextImage(
+  lines: string[],
+  widthMm: number,
+  fontSizePt: number,
+  fontWeight: 'normal' | 'bold',
+  colorRgb: [number, number, number],
+  align: 'left' | 'right' | 'center',
+): {dataUrl: string; widthMm: number; heightMm: number} | null {
+  if (typeof document === 'undefined') return null;
+
+  const fontSizeCssPx = fontSizePt * (96 / 72);
+  const lineHeightCssPx = fontSizeCssPx * 1.48;
+  const widthCssPx = Math.max(12, widthMm * MM_TO_CSS_PX);
+  const heightCssPx = Math.max(1, lines.length) * lineHeightCssPx;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.ceil(widthCssPx * CANVAS_SCALE);
+  canvas.height = Math.ceil(heightCssPx * CANVAS_SCALE);
+
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  ctx.scale(CANVAS_SCALE, CANVAS_SCALE);
+  ctx.font = buildCanvasFont(fontSizeCssPx, fontWeight);
+  ctx.fillStyle = `rgb(${colorRgb[0]}, ${colorRgb[1]}, ${colorRgb[2]})`;
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = align;
+
+  const xPx =
+    align === 'right'
+      ? widthCssPx
+      : align === 'center'
+        ? widthCssPx / 2
+        : 0;
+
+  lines.forEach((line, idx) => {
+    ctx.fillText(line, xPx, (idx + 0.5) * lineHeightCssPx);
+  });
+
+  return {
+    dataUrl: canvas.toDataURL('image/png'),
+    widthMm,
+    heightMm: heightCssPx / MM_TO_CSS_PX,
+  };
+}
+
+function drawSmartText(
+  doc: jsPDF,
+  text: string,
+  x: number,
+  baselineY: number,
+  opts: {
+    maxWidthMm: number;
+    fontSizePt: number;
+    fontWeight?: 'normal' | 'bold';
+    colorRgb: [number, number, number];
+    align?: 'left' | 'right' | 'center';
+  },
+): number {
+  const fontWeight = opts.fontWeight ?? 'normal';
+  const align = opts.align ?? 'left';
+
+  if (!containsNonLatin1(text)) {
+    doc.setFont('helvetica', fontWeight);
+    doc.setFontSize(opts.fontSizePt);
+    doc.setTextColor(...opts.colorRgb);
+    const lines = doc.splitTextToSize(text, opts.maxWidthMm) as string[];
+    doc.text(lines, x, baselineY, {align});
+    return lines.length * (opts.fontSizePt * PT_TO_MM * 1.25);
+  }
+
+  const lines = wrapCanvasText(
+    text,
+    opts.maxWidthMm,
+    opts.fontSizePt,
+    fontWeight,
+  );
+  const rendered = renderCanvasTextImage(
+    lines,
+    opts.maxWidthMm,
+    opts.fontSizePt,
+    fontWeight,
+    opts.colorRgb,
+    align,
+  );
+
+  if (!rendered) {
+    doc.setFont('helvetica', fontWeight);
+    doc.setFontSize(opts.fontSizePt);
+    doc.setTextColor(...opts.colorRgb);
+    doc.text(text, x, baselineY, {align});
+    return opts.fontSizePt * PT_TO_MM * 1.25;
+  }
+
+  const leftX =
+    align === 'right'
+      ? x - opts.maxWidthMm
+      : align === 'center'
+        ? x - opts.maxWidthMm / 2
+        : x;
+  const topY = baselineY - opts.fontSizePt * PT_TO_MM * 1.02;
+
+  doc.addImage(
+    rendered.dataUrl,
+    'PNG',
+    leftX,
+    topY,
+    rendered.widthMm,
+    rendered.heightMm,
+    undefined,
+    'FAST',
+  );
+
+  return rendered.heightMm;
+}
+
+function normalizeRgbColor(
+  raw: unknown,
+  fallback: [number, number, number],
+): [number, number, number] {
+  if (Array.isArray(raw) && raw.length >= 3) {
+    return [Number(raw[0]) || 0, Number(raw[1]) || 0, Number(raw[2]) || 0];
+  }
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return [raw, raw, raw];
+  }
+  return fallback;
+}
+
+interface UnicodeCellPayload {
+  rawText: string;
+  fontSizePt: number;
+  fontWeight: 'normal' | 'bold';
+  colorRgb: [number, number, number];
+  align: 'left' | 'right' | 'center';
+  valign: 'top' | 'middle' | 'bottom';
+}
+
+function createUnicodeAutoTableHooks(
+  doc: jsPDF,
+  extraDidParseCell?: (data: CellHookData) => void,
+) {
+  const unicodeCells = new Map<object, UnicodeCellPayload>();
+
+  return {
+    didParseCell: (data: CellHookData) => {
+      extraDidParseCell?.(data);
+
+      const rawText = Array.isArray(data.cell.text)
+        ? data.cell.text.join('\n')
+        : String(data.cell.raw ?? '');
+      if (!rawText || !containsNonLatin1(rawText)) return;
+
+      const styles = data.cell.styles;
+      const cellWidthMm =
+        typeof styles.cellWidth === 'number'
+          ? styles.cellWidth
+          : typeof data.column.width === 'number' && data.column.width > 0
+            ? data.column.width
+            : 40;
+      const padH = data.cell.padding('left') + data.cell.padding('right');
+      const padV = data.cell.padding('top') + data.cell.padding('bottom');
+      const innerWidthMm = Math.max(8, cellWidthMm - padH);
+
+      const fontSizePt = styles.fontSize || 8;
+      const fontWeight: 'normal' | 'bold' =
+        styles.fontStyle === 'bold' ? 'bold' : 'normal';
+      const lines = wrapCanvasText(rawText, innerWidthMm, fontSizePt, fontWeight);
+      const lineHeightMm = fontSizePt * PT_TO_MM * 1.48;
+      const neededHeightMm = lines.length * lineHeightMm + padV;
+
+      styles.minCellHeight = Math.max(
+        styles.minCellHeight || 0,
+        neededHeightMm,
+      );
+
+      const align =
+        styles.halign === 'right' || styles.halign === 'center'
+          ? styles.halign
+          : 'left';
+      const valign =
+        styles.valign === 'top' || styles.valign === 'bottom'
+          ? styles.valign
+          : 'middle';
+
+      unicodeCells.set(data.cell, {
+        rawText,
+        fontSizePt,
+        fontWeight,
+        colorRgb: normalizeRgbColor(styles.textColor, COLORS.charcoal),
+        align,
+        valign,
+      });
+
+      data.cell.text = [''];
+    },
+    didDrawCell: (data: CellHookData) => {
+      const info = unicodeCells.get(data.cell);
+      if (!info) return;
+
+      const padLeft = data.cell.padding('left');
+      const padRight = data.cell.padding('right');
+      const padTop = data.cell.padding('top');
+      const padBottom = data.cell.padding('bottom');
+
+      const innerW = Math.max(4, data.cell.width - padLeft - padRight);
+      const innerH = Math.max(4, data.cell.height - padTop - padBottom);
+
+      const lines = wrapCanvasText(
+        info.rawText,
+        innerW,
+        info.fontSizePt,
+        info.fontWeight,
+      );
+      const rendered = renderCanvasTextImage(
+        lines,
+        innerW,
+        info.fontSizePt,
+        info.fontWeight,
+        info.colorRgb,
+        info.align,
+      );
+      if (!rendered) return;
+
+      let y = data.cell.y + padTop;
+      if (info.valign === 'middle') {
+        y = data.cell.y + padTop + Math.max(0, (innerH - rendered.heightMm) / 2);
+      } else if (info.valign === 'bottom') {
+        y = data.cell.y + padTop + Math.max(0, innerH - rendered.heightMm);
+      }
+
+      doc.addImage(
+        rendered.dataUrl,
+        'PNG',
+        data.cell.x + padLeft,
+        y,
+        rendered.widthMm,
+        rendered.heightMm,
+        undefined,
+        'FAST',
+      );
+    },
+  };
 }
 
 function getEffectiveEntryMetrics(entry: DonationEntry) {
@@ -122,115 +489,74 @@ function drawDocumentHeader(
   const margin = 14;
   const contentWidth = pageWidth - margin * 2;
 
-  // Top emerald header band
-  doc.setFillColor(...COLORS.emerald);
-  doc.rect(0, 0, pageWidth, 26, 'F');
+  // Clean top accent rule
+  doc.setDrawColor(...COLORS.emerald);
+  doc.setLineWidth(0.8);
+  doc.line(margin, 11, pageWidth - margin, 11);
 
-  doc.setTextColor(...COLORS.white);
+  doc.setTextColor(...COLORS.emerald);
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(15);
-  doc.text('Masjid Amanah', margin, 11.5);
+  doc.setFontSize(13);
+  doc.text('Masjid Amanah', margin, 18);
 
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(9.5);
-  doc.text(opts.subtitle, margin, 18);
-
-  const generatedAt = `Generated ${formatDateTime(new Date().toISOString())}`;
-  doc.setFontSize(8.5);
-  doc.text(generatedAt, pageWidth - margin, 11.5, {align: 'right'});
-
-  if (opts.mosqueName) {
-    doc.setFont('helvetica', 'bold');
-    doc.text(opts.mosqueName, pageWidth - margin, 18, {align: 'right'});
-  }
-
-  // Event info block
-  let y = 34;
-  doc.setTextColor(...COLORS.charcoal);
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(13.5);
-  const titleLines = doc.splitTextToSize(opts.event.title, contentWidth) as string[];
-  doc.text(titleLines, margin, y);
-  y += titleLines.length * 5.5 + 1.5;
-
+  doc.setTextColor(...COLORS.stone);
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(9);
-  doc.setTextColor(...COLORS.stone);
+  doc.text(opts.subtitle, margin, 23);
+
+  const generatedAt = `Generated ${formatDateTime(new Date().toISOString())}`;
+  doc.setFontSize(8);
+  doc.setTextColor(...COLORS.muted);
+  doc.text(generatedAt, pageWidth - margin, 23, {align: 'right'});
+
+  if (opts.mosqueName) {
+    drawSmartText(doc, opts.mosqueName, pageWidth - margin, 18, {
+      maxWidthMm: contentWidth * 0.48,
+      fontSizePt: 9,
+      fontWeight: 'bold',
+      colorRgb: COLORS.charcoal,
+      align: 'right',
+    });
+  }
+
+  doc.setDrawColor(...COLORS.border);
+  doc.setLineWidth(0.25);
+  doc.line(margin, 26.5, pageWidth - margin, 26.5);
+
+  // Event info block
+  let y = 33;
+  const titleHeight = drawSmartText(doc, opts.event.title, margin, y, {
+    maxWidthMm: contentWidth,
+    fontSizePt: 12.5,
+    fontWeight: 'bold',
+    colorRgb: COLORS.charcoal,
+  });
+  y += titleHeight + 1.2;
 
   const metaParts = [
-    `Event Date: ${formatDateTime(opts.event.eventDate)}`,
+    `Date: ${formatDateTime(opts.event.eventDate)}`,
     `Status: ${opts.event.isActive ? 'Active' : 'Closed'}`,
   ];
   if (opts.preparedBy) {
     metaParts.push(opts.preparedBy);
   }
-  const metaLine = metaParts.join('   |   ');
-  const metaLines = doc.splitTextToSize(metaLine, contentWidth) as string[];
-  doc.text(metaLines, margin, y);
-  y += metaLines.length * 4.2 + 1;
-
   if (opts.filterNote) {
-    doc.setTextColor(...COLORS.emerald);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(8.5);
-    const filterLines = doc.splitTextToSize(
-      `Scope: ${opts.filterNote}`,
-      contentWidth,
-    ) as string[];
-    doc.text(filterLines, margin, y);
-    y += filterLines.length * 4 + 1;
+    metaParts.push(opts.filterNote);
   }
+  const metaLine = metaParts.join('  |  ');
+  const metaHeight = drawSmartText(doc, metaLine, margin, y, {
+    maxWidthMm: contentWidth,
+    fontSizePt: 8.5,
+    fontWeight: 'normal',
+    colorRgb: COLORS.stone,
+  });
+  y += metaHeight + 1;
 
   doc.setDrawColor(...COLORS.border);
-  doc.setLineWidth(0.3);
-  doc.line(margin, y + 1.5, pageWidth - margin, y + 1.5);
+  doc.setLineWidth(0.25);
+  doc.line(margin, y + 1, pageWidth - margin, y + 1);
 
   return y + 7;
-}
-
-function drawSummaryKpiCards(
-  doc: jsPDF,
-  startY: number,
-  cards: {
-    label: string;
-    value: string;
-    subtext?: string;
-    valueColor?: [number, number, number];
-  }[],
-): number {
-  const margin = 14;
-  const pageWidth = doc.internal.pageSize.getWidth();
-  const contentWidth = pageWidth - margin * 2;
-  const gap = 4;
-  const cardWidth = (contentWidth - gap * (cards.length - 1)) / cards.length;
-  const cardHeight = 20;
-
-  cards.forEach((card, idx) => {
-    const x = margin + idx * (cardWidth + gap);
-    doc.setFillColor(...COLORS.limestone);
-    doc.setDrawColor(...COLORS.border);
-    doc.setLineWidth(0.3);
-    doc.roundedRect(x, startY, cardWidth, cardHeight, 2, 2, 'FD');
-
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(8);
-    doc.setTextColor(...COLORS.stone);
-    doc.text(card.label, x + 3.5, startY + 5.5);
-
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(10.5);
-    doc.setTextColor(...(card.valueColor ?? COLORS.charcoal));
-    doc.text(card.value, x + 3.5, startY + 12.2);
-
-    if (card.subtext) {
-      doc.setFont('helvetica', 'normal');
-      doc.setFontSize(7.5);
-      doc.setTextColor(...COLORS.muted);
-      doc.text(card.subtext, x + 3.5, startY + 17);
-    }
-  });
-
-  return startY + cardHeight + 7;
 }
 
 function addPageFooters(doc: jsPDF, footerLabel: string) {
@@ -245,10 +571,16 @@ function addPageFooters(doc: jsPDF, footerLabel: string) {
     doc.setLineWidth(0.25);
     doc.line(margin, pageHeight - 12, pageWidth - margin, pageHeight - 12);
 
+    drawSmartText(doc, footerLabel, margin, pageHeight - 7, {
+      maxWidthMm: pageWidth - margin * 2 - 28,
+      fontSizePt: 8,
+      fontWeight: 'normal',
+      colorRgb: COLORS.muted,
+    });
+
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(8);
     doc.setTextColor(...COLORS.muted);
-    doc.text(footerLabel, margin, pageHeight - 7);
     doc.text(`Page ${i} of ${totalPages}`, pageWidth - margin, pageHeight - 7, {
       align: 'right',
     });
@@ -266,7 +598,11 @@ export interface GeneralUserPdfParams {
   mode: PdfExportMode;
 }
 
-export function exportGeneralUserDonationsPdf(params: GeneralUserPdfParams) {
+export async function exportGeneralUserDonationsPdf(
+  params: GeneralUserPdfParams,
+): Promise<void> {
+  await ensureBengaliFontReady();
+
   const {
     event,
     entries,
@@ -281,10 +617,6 @@ export function exportGeneralUserDonationsPdf(params: GeneralUserPdfParams) {
   const doc = new jsPDF({orientation: 'portrait', unit: 'mm', format: 'a4'});
   const margin = 14;
   const totals = computeEntriesSummary(entries);
-  const collectionPct =
-    totals.totalAmount > 0
-      ? Math.round((totals.paidAmount / totals.totalAmount) * 100)
-      : 0;
 
   const preparedByParts: string[] = [];
   if (collectorName) preparedByParts.push(`Collector: ${collectorName}`);
@@ -293,51 +625,26 @@ export function exportGeneralUserDonationsPdf(params: GeneralUserPdfParams) {
   let y = drawDocumentHeader(doc, {
     subtitle:
       mode === 'summary'
-        ? 'Collector Donation Summary Report'
-        : 'Collector Donation Ledger (Summary & Entries)',
+        ? 'Collector Donation Summary'
+        : 'Collector Donation Ledger',
     event,
     mosqueName,
     preparedBy: preparedByParts.join(' · ') || undefined,
     filterNote:
       filterNote ||
-      `All Entries (${entries.length}${
+      `${entries.length}${
         entries.length !== totalEventEntriesCount
           ? ` of ${totalEventEntriesCount}`
           : ''
-      })`,
+      } Entries`,
   });
-
-  y = drawSummaryKpiCards(doc, y, [
-    {
-      label: 'Entries',
-      value: String(totals.entryCount),
-      subtext: `${totals.paidCount} Paid · ${totals.dueCount} Due`,
-    },
-    {
-      label: 'Total Pledged',
-      value: formatBdt(totals.totalAmount),
-      subtext: 'Recorded pledges',
-    },
-    {
-      label: 'Collected',
-      value: formatBdt(totals.paidAmount),
-      subtext: `${collectionPct}% collected`,
-      valueColor: COLORS.emerald,
-    },
-    {
-      label: 'Due Balance',
-      value: formatBdt(totals.dueAmount),
-      subtext: totals.dueAmount > 0 ? 'Outstanding' : 'Fully settled',
-      valueColor: totals.dueAmount > 0 ? COLORS.amber : COLORS.stone,
-    },
-  ]);
 
   // Summary breakdown table
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(10.5);
+  doc.setFontSize(10);
   doc.setTextColor(...COLORS.charcoal);
-  doc.text('Payment Status Summary', margin, y);
-  y += 3;
+  doc.text('Summary', margin, y);
+  y += 2.5;
 
   const paidEntries = entries.filter(
     (entry) => getEffectiveEntryMetrics(entry).status === 'PAID',
@@ -352,24 +659,28 @@ export function exportGeneralUserDonationsPdf(params: GeneralUserPdfParams) {
     startY: y,
     margin: {left: margin, right: margin},
     theme: 'grid',
+    styles: {
+      lineColor: COLORS.border,
+      lineWidth: 0.2,
+    },
     headStyles: {
-      fillColor: COLORS.emerald,
-      textColor: COLORS.white,
+      fillColor: COLORS.headerBg,
+      textColor: COLORS.charcoal,
       fontStyle: 'bold',
       fontSize: 8.5,
-      cellPadding: 2.5,
+      cellPadding: 2.4,
     },
     bodyStyles: {
       fontSize: 8.5,
       textColor: COLORS.charcoal,
-      cellPadding: 2.5,
+      cellPadding: 2.4,
     },
     footStyles: {
-      fillColor: COLORS.emeraldLight,
+      fillColor: COLORS.footBg,
       textColor: COLORS.charcoal,
       fontStyle: 'bold',
       fontSize: 8.5,
-      cellPadding: 2.5,
+      cellPadding: 2.4,
     },
     head: [
       ['Category', 'Entries', 'Pledged (BDT)', 'Collected (BDT)', 'Due (BDT)'],
@@ -412,18 +723,31 @@ export function exportGeneralUserDonationsPdf(params: GeneralUserPdfParams) {
 
   if (mode === 'full') {
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(10.5);
+    doc.setFontSize(10);
     doc.setTextColor(...COLORS.charcoal);
     doc.text(`Donation Entries (${entries.length})`, margin, y);
-    y += 3;
+    y += 2.5;
+
+    const entryHooks = createUnicodeAutoTableHooks(doc, (data) => {
+      if (data.section === 'body' && data.column.index === 6) {
+        const val = String(data.cell.raw ?? '').toUpperCase();
+        data.cell.styles.fontStyle = 'bold';
+        data.cell.styles.textColor =
+          val === 'PAID' ? COLORS.emerald : COLORS.amber;
+      }
+    });
 
     autoTable(doc, {
       startY: y,
       margin: {left: margin, right: margin, bottom: 18},
-      theme: 'striped',
+      theme: 'grid',
+      styles: {
+        lineColor: COLORS.border,
+        lineWidth: 0.2,
+      },
       headStyles: {
-        fillColor: COLORS.emerald,
-        textColor: COLORS.white,
+        fillColor: COLORS.headerBg,
+        textColor: COLORS.charcoal,
         fontStyle: 'bold',
         fontSize: 8,
         cellPadding: 2.2,
@@ -435,10 +759,10 @@ export function exportGeneralUserDonationsPdf(params: GeneralUserPdfParams) {
         valign: 'middle',
       },
       alternateRowStyles: {
-        fillColor: COLORS.limestone,
+        fillColor: COLORS.zebra,
       },
       footStyles: {
-        fillColor: COLORS.emeraldLight,
+        fillColor: COLORS.footBg,
         textColor: COLORS.charcoal,
         fontStyle: 'bold',
         fontSize: 8,
@@ -491,14 +815,7 @@ export function exportGeneralUserDonationsPdf(params: GeneralUserPdfParams) {
         6: {cellWidth: 14, halign: 'center'},
         7: {cellWidth: 24},
       },
-      didParseCell: (data) => {
-        if (data.section === 'body' && data.column.index === 6) {
-          const val = String(data.cell.raw ?? '').toUpperCase();
-          data.cell.styles.fontStyle = 'bold';
-          data.cell.styles.textColor =
-            val === 'PAID' ? COLORS.emerald : COLORS.amber;
-        }
-      },
+      ...entryHooks,
     });
   }
 
@@ -520,11 +837,17 @@ export interface MosqueAdminPdfParams {
   mode: PdfExportMode;
 }
 
-export function exportMosqueAdminDonationsPdf(params: MosqueAdminPdfParams) {
+export async function exportMosqueAdminDonationsPdf(
+  params: MosqueAdminPdfParams,
+): Promise<void> {
+  await ensureBengaliFontReady();
+
   const {event, groups, mosqueName, adminName, filterNote, mode} = params;
 
   const doc = new jsPDF({orientation: 'portrait', unit: 'mm', format: 'a4'});
   const margin = 14;
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const contentWidth = pageWidth - margin * 2;
 
   const groupSummaries = groups.map((group) => {
     const computed = computeEntriesSummary(group.entries);
@@ -536,63 +859,40 @@ export function exportMosqueAdminDonationsPdf(params: MosqueAdminPdfParams) {
 
   const allEntries = groups.flatMap((g) => g.entries);
   const grandTotals = computeEntriesSummary(allEntries);
-  const collectionPct =
-    grandTotals.totalAmount > 0
-      ? Math.round((grandTotals.paidAmount / grandTotals.totalAmount) * 100)
-      : 0;
 
   let y = drawDocumentHeader(doc, {
     subtitle:
       mode === 'summary'
-        ? 'Mosque Event Donation Summary Report'
-        : 'Mosque Event Full Donation Ledger (Summary & Entries)',
+        ? 'Mosque Donation Summary'
+        : 'Mosque Donation Ledger',
     event,
     mosqueName,
-    preparedBy: adminName ? `Mosque Admin: ${adminName}` : undefined,
+    preparedBy: adminName ? `Admin: ${adminName}` : undefined,
     filterNote:
       filterNote ||
       `${groups.length} ${groups.length === 1 ? 'Collector' : 'Collectors'} · ${grandTotals.entryCount} Entries`,
   });
 
-  y = drawSummaryKpiCards(doc, y, [
-    {
-      label: 'Entries & Collectors',
-      value: `${grandTotals.entryCount} Entries`,
-      subtext: `${groups.length} collectors · ${grandTotals.paidCount} Paid / ${grandTotals.dueCount} Due`,
-    },
-    {
-      label: 'Total Pledged',
-      value: formatBdt(grandTotals.totalAmount),
-      subtext: 'Event total pledged',
-    },
-    {
-      label: 'Total Collected',
-      value: formatBdt(grandTotals.paidAmount),
-      subtext: `${collectionPct}% collected`,
-      valueColor: COLORS.emerald,
-    },
-    {
-      label: 'Total Due Balance',
-      value: formatBdt(grandTotals.dueAmount),
-      subtext: grandTotals.dueAmount > 0 ? 'Pending collection' : 'Fully settled',
-      valueColor: grandTotals.dueAmount > 0 ? COLORS.amber : COLORS.stone,
-    },
-  ]);
-
   // Collector-wise summary table
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(10.5);
+  doc.setFontSize(10);
   doc.setTextColor(...COLORS.charcoal);
-  doc.text('Collector-Wise Summary', margin, y);
-  y += 3;
+  doc.text('Collector Summary', margin, y);
+  y += 2.5;
+
+  const collectorSummaryHooks = createUnicodeAutoTableHooks(doc);
 
   autoTable(doc, {
     startY: y,
     margin: {left: margin, right: margin, bottom: 18},
     theme: 'grid',
+    styles: {
+      lineColor: COLORS.border,
+      lineWidth: 0.2,
+    },
     headStyles: {
-      fillColor: COLORS.emerald,
-      textColor: COLORS.white,
+      fillColor: COLORS.headerBg,
+      textColor: COLORS.charcoal,
       fontStyle: 'bold',
       fontSize: 8,
       cellPadding: 2.2,
@@ -603,10 +903,10 @@ export function exportMosqueAdminDonationsPdf(params: MosqueAdminPdfParams) {
       cellPadding: 2.2,
     },
     alternateRowStyles: {
-      fillColor: COLORS.limestone,
+      fillColor: COLORS.zebra,
     },
     footStyles: {
-      fillColor: COLORS.emeraldLight,
+      fillColor: COLORS.footBg,
       textColor: COLORS.charcoal,
       fontStyle: 'bold',
       fontSize: 8,
@@ -656,6 +956,7 @@ export function exportMosqueAdminDonationsPdf(params: MosqueAdminPdfParams) {
       6: {cellWidth: 23, halign: 'right'},
       7: {cellWidth: 23, halign: 'right'},
     },
+    ...collectorSummaryHooks,
   });
 
   if (mode === 'full') {
@@ -668,31 +969,49 @@ export function exportMosqueAdminDonationsPdf(params: MosqueAdminPdfParams) {
         currentY = 18;
       }
 
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(10);
-      doc.setTextColor(...COLORS.emerald);
-      doc.text(
+      const collectorHeadingHeight = drawSmartText(
+        doc,
         `Collector: ${item.group.collector.fullName} (${item.group.collector.phoneNumber})`,
         margin,
         currentY,
+        {
+          maxWidthMm: contentWidth,
+          fontSizePt: 10,
+          fontWeight: 'bold',
+          colorRgb: COLORS.emerald,
+        },
       );
 
+      const sublineY = currentY + collectorHeadingHeight + 0.5;
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(8.5);
       doc.setTextColor(...COLORS.stone);
       doc.text(
         `Entries: ${item.entryCount}  |  Pledged: ${formatBdt(item.totalAmount)}  |  Collected: ${formatBdt(item.paidAmount)}  |  Due: ${formatBdt(item.dueAmount)}`,
         margin,
-        currentY + 4.5,
+        sublineY,
       );
 
+      const groupHooks = createUnicodeAutoTableHooks(doc, (data) => {
+        if (data.section === 'body' && data.column.index === 6) {
+          const val = String(data.cell.raw ?? '').toUpperCase();
+          data.cell.styles.fontStyle = 'bold';
+          data.cell.styles.textColor =
+            val === 'PAID' ? COLORS.emerald : COLORS.amber;
+        }
+      });
+
       autoTable(doc, {
-        startY: currentY + 7,
+        startY: sublineY + 2.5,
         margin: {left: margin, right: margin, bottom: 18},
-        theme: 'striped',
+        theme: 'grid',
+        styles: {
+          lineColor: COLORS.border,
+          lineWidth: 0.2,
+        },
         headStyles: {
-          fillColor: COLORS.emerald,
-          textColor: COLORS.white,
+          fillColor: COLORS.headerBg,
+          textColor: COLORS.charcoal,
           fontStyle: 'bold',
           fontSize: 8,
           cellPadding: 2,
@@ -704,10 +1023,10 @@ export function exportMosqueAdminDonationsPdf(params: MosqueAdminPdfParams) {
           valign: 'middle',
         },
         alternateRowStyles: {
-          fillColor: COLORS.limestone,
+          fillColor: COLORS.zebra,
         },
         footStyles: {
-          fillColor: COLORS.emeraldLight,
+          fillColor: COLORS.footBg,
           textColor: COLORS.charcoal,
           fontStyle: 'bold',
           fontSize: 8,
@@ -760,14 +1079,7 @@ export function exportMosqueAdminDonationsPdf(params: MosqueAdminPdfParams) {
           6: {cellWidth: 14, halign: 'center'},
           7: {cellWidth: 24},
         },
-        didParseCell: (data) => {
-          if (data.section === 'body' && data.column.index === 6) {
-            const val = String(data.cell.raw ?? '').toUpperCase();
-            data.cell.styles.fontStyle = 'bold';
-            data.cell.styles.textColor =
-              val === 'PAID' ? COLORS.emerald : COLORS.amber;
-          }
-        },
+        ...groupHooks,
       });
 
       currentY = getLastTableY(doc, currentY + 25) + 9;
